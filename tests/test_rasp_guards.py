@@ -57,7 +57,7 @@ def test_rule_validation(case):
         assert parsed.guard is not None and list(parsed.guard.cves) == case["raw"]["cves"]
 
 
-@pytest.mark.parametrize("case", FIXTURE["checks"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", [c for c in FIXTURE["checks"] if "python" in c.get("runtimes", ["python"])], ids=lambda c: c["name"])
 def test_checks(case):
     rule = _sinks.parse_sink_rule({"id": "guard.case", "cves": ["CVE-2021-23337"], "module": "m", "target": "f", **case["rule"]})
     assert rule is not None and rule.guard is not None
@@ -452,3 +452,12 @@ def test_the_first_call_sends_one_report_after_a_settle_then_at_most_every_10_mi
     assert sent == [1, 2]
     clock.advance(_guards.FIRST_CALL_EVERY_S * 3)
     assert sent == [1, 2]
+
+
+def test_pydash_class_pollution_from_input_blocks(libs):
+    events = use_engine("block")
+    use(set_guard())
+    path = "__class__.__init__.__globals__.SECRET"
+    with pytest.raises(RaspBlockedError):
+        in_request([req(path, "body.path")], lambda: libs.dash.set_({}, path, "x"))
+    assert events.attacks() == [("virtual_patch", "vp.guard.cve_2023_26145.pydash_set", "blocked")]

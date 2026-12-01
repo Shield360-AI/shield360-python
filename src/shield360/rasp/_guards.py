@@ -196,34 +196,42 @@ _MAX_NODES = 2000
 _MAX_DEPTH = 16
 
 
-def _proto_in_string(s: str) -> Optional[str]:
-    if "__proto__" not in s and "prototype" not in s:
-        return None
+# Python only: class pollution (pydash CVE-2023-26145 and its family) walks
+# dunder attributes from an object to its class, globals and builtins.
+CLASS_POLLUTION = frozenset(
+    ("__class__", "__globals__", "__init__", "__dict__", "__base__", "__bases__", "__mro__", "__subclasses__")
+)
+_POLLUTING = frozenset(("__proto__", "prototype")) | CLASS_POLLUTION
+
+
+def _proto_in_string(s: str, found: List[str]) -> None:
+    if "__" not in s and "prototype" not in s:
+        return
     for t in _PROTO_TOKEN.findall(s):
-        if t in ("__proto__", "prototype"):
-            return t
-    return None
+        if t in _POLLUTING and t not in found:
+            found.append(t)
 
 
-def proto_segment(value: Any) -> Optional[str]:
-    """The polluting segment (``__proto__`` or ``prototype``) the value names,
-    or None: a property path string, a list of segments (or of strings such as
+def proto_segments(value: Any) -> List[str]:
+    """Every polluting segment (``__proto__``, ``prototype``, or in Python a
+    class-pollution dunder such as ``__class__`` or ``__globals__``) the value
+    names: a property path string, a list of segments (or of strings such as
     argv), or a mapping tree's keys. Bounded: 2000 nodes, depth 16."""
+    found: List[str] = []
     if isinstance(value, str):
-        return _proto_in_string(value)
+        _proto_in_string(value, found)
+        return found
     if not isinstance(value, (Mapping, list, tuple)):
-        return None
+        return found
     stack: List[Tuple[Any, int]] = [(value, 0)]
     nodes = 0
     while stack:
         node, depth = stack.pop()
         nodes += 1
         if nodes > _MAX_NODES:
-            return None
+            break
         if isinstance(node, str):
-            t = _proto_in_string(node)
-            if t:
-                return t
+            _proto_in_string(node, found)
             continue
         if depth > _MAX_DEPTH:
             continue
@@ -232,12 +240,16 @@ def proto_segment(value: Any) -> Optional[str]:
         elif isinstance(node, Mapping):
             for key, child in node.items():
                 if isinstance(key, str):
-                    t = _proto_in_string(key)
-                    if t:
-                        return t
+                    _proto_in_string(key, found)
                 if isinstance(child, (Mapping, list, tuple)):
                     stack.append((child, depth + 1))
-    return None
+    return found
+
+
+def proto_segment(value: Any) -> Optional[str]:
+    """The first polluting segment the value names, or None."""
+    found = proto_segments(value)
+    return found[0] if found else None
 
 
 def _strings(value: Any) -> Any:
@@ -290,9 +302,10 @@ def run_guard_check(check: str, g: Guard, value: Any, inputs: Optional[Sequence[
         return GuardResult(False, None, False)
     found: Optional[RaspInput] = None
     if check == "proto":
-        seg = proto_segment(value)
-        if seg:
-            found = next((i for i in inputs if seg in i.value or seg in i.key), None)
+        # Any segment the value names that came from input (not only the first one found).
+        segs = proto_segments(value)
+        if segs:
+            found = next((i for i in inputs if any(seg in i.value or seg in i.key for seg in segs)), None)
     elif check == "budget":
         limit = g.max_length or 0
         if isinstance(value, str) and len(value) > limit:
