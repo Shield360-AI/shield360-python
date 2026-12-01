@@ -6,7 +6,7 @@ This module provides a CLI tool for auto-instrumenting Python applications
 with Shield360 observability without requiring code changes.
 
 Usage:
-    shield360-instrument --application_name myapp --otlp_endpoint https://app.shield360.ai python app.py
+    shield360-instrument --application-name myapp --otlp-endpoint https://app.shield360.ai python app.py
 """
 
 import os
@@ -14,13 +14,25 @@ import sys
 import argparse
 import logging
 from shutil import which
+from typing import List, Optional
 
 from shield360.cli.config import get_cli_parameters
 
 logger = logging.getLogger(__name__)
 
 
-def parse_arguments() -> tuple:
+def _package_version() -> str:
+    """The installed shield360 version, shown by --version."""
+    # SHIELD: report the real package version instead of a fixed 1.0.0.
+    try:
+        from importlib.metadata import version
+
+        return version("shield360")
+    except Exception:  # pylint: disable=broad-exception-caught
+        return "unknown"
+
+
+def parse_arguments(argv: Optional[List[str]] = None) -> tuple:
     """Parse command line arguments and return parsed args and target command."""
     # Build environment variables help text
     env_vars_help = []
@@ -37,7 +49,7 @@ def parse_arguments() -> tuple:
         epilog=f"""
 Examples:
   # Using CLI arguments
-  shield360-instrument --service-name myapp --deployment-environment production python app.py
+  shield360-instrument --service-name myapp --environment production python app.py
   
   # Using environment variables (takes precedence over CLI args)
   OTEL_SERVICE_NAME=myapp OTEL_DEPLOYMENT_ENVIRONMENT=production shield360-instrument python app.py
@@ -57,18 +69,25 @@ Environment Variables (take precedence over CLI arguments):
     # Dynamically add CLI arguments from PARAMETER_CONFIG
     cli_params = get_cli_parameters()
     for param_name, config in cli_params.items():
-        cli_arg = f"--{param_name}"  # Use underscores like function parameters
+        # SHIELD: accept --flag-name (shown in help) and --flag_name (the init() parameter name).
+        cli_args = [f"--{param_name.replace('_', '-')}"]
+        if "_" in param_name:
+            cli_args.append(f"--{param_name}")
         cli_help = (
             f"{config.get('cli_help', '')} (equivalent to {config.get('env_var', '')})"
         )
         cli_type = config.get("cli_type", str)
 
         if cli_type == bool:
-            parser.add_argument(cli_arg, action="store_true", help=cli_help)
+            parser.add_argument(
+                *cli_args, dest=param_name, action="store_true", help=cli_help
+            )
         else:
-            parser.add_argument(cli_arg, help=cli_help)
+            parser.add_argument(*cli_args, dest=param_name, help=cli_help)
 
-    parser.add_argument("--version", action="version", version="%(prog)s 1.0.0")
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {_package_version()}"
+    )
 
     # Use OpenTelemetry's approach: command and command_args with REMAINDER
     parser.add_argument("command", help="Your Python application.")
@@ -78,7 +97,7 @@ Environment Variables (take precedence over CLI arguments):
         nargs=argparse.REMAINDER,
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Reconstruct target command from OpenTelemetry's format
     target_command = [args.command] + args.command_args
