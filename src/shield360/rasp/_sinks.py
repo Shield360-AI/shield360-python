@@ -5,6 +5,11 @@ module, a dotted path to a function, an argument and one of the checks.
 
 This part parses and validates rules and keeps the rule set in force;
 ``_hooks/sinks.py`` applies it (wraps the named functions) while RASP is on.
+
+SHIELD: CVE function guards (README "CVE function guards") are sink rules
+that carry ``cves``: version-gated, capped by the ``virtual_patch`` mode,
+with three checks of their own (``_guards.py``) and a cap of 256 apart from
+the 64 sink rules.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from importlib import resources
 from typing import Any, Callable, List, Optional
 
 from shield360.rasp._detect import DESER_FORMATS, FILE_OPS
+from shield360.rasp._guards import GUARD_CHECKS, GUARD_ID, MAX_GUARDS, Guard, parse_guard
 from shield360.rasp._lexers import SQL_DIALECTS
 
 MAX_RULES = 64
@@ -43,6 +49,8 @@ class SinkRule:  # pylint: disable=too-many-instance-attributes
     op: Optional[str] = None
     format: Optional[str] = None
     resolves_external: bool = False
+    # SHIELD: CVE function guards — present when the rule carries ``cves``.
+    guard: Optional[Guard] = None
 
 
 def _module_ok(m: Any) -> bool:
@@ -65,6 +73,9 @@ def parse_sink_rule(raw: Any) -> Optional[SinkRule]:
     rid = raw.get("id")
     if not isinstance(rid, str) or len(rid) > 59 or not _RULE_ID.fullmatch(rid):
         return None
+    is_guard = "cves" in raw
+    if is_guard and not GUARD_ID.fullmatch(rid):
+        return None
     if not _module_ok(raw.get("module")):
         return None
     target = raw.get("target")
@@ -74,7 +85,10 @@ def parse_sink_rule(raw: Any) -> Optional[SinkRule]:
     if not segments or len(segments) > 4 or not all(_segment_ok(s) for s in segments):
         return None
     check = raw.get("check")
-    if not isinstance(check, str) or check not in _CHECKS:
+    if not isinstance(check, str) or not (check in _CHECKS or (is_guard and check in GUARD_CHECKS)):
+        return None
+    guard = parse_guard(raw, check) if is_guard else None
+    if is_guard and guard is None:
         return None
     runtimes = raw.get("runtimes")
     if runtimes is not None and not (isinstance(runtimes, list) and all(isinstance(x, str) for x in runtimes)):
@@ -110,22 +124,32 @@ def parse_sink_rule(raw: Any) -> Optional[SinkRule]:
         op=raw.get("op"),
         format=raw.get("format"),
         resolves_external=raw.get("resolvesExternal") is True,
+        guard=guard,
     )
 
 
 def parse_sink_rules(raw: Any) -> List[SinkRule]:
-    """A list: at most 64 rules, invalid ones dropped, duplicate ids keep the first."""
+    """A list: at most 64 sink rules and, apart, at most 256 guards; invalid
+    ones dropped one by one, duplicate ids keep the first."""
     if not isinstance(raw, list):
         return []
     out: List[SinkRule] = []
     ids = set()
+    rules = guards = 0
     for item in raw:
-        if len(out) >= MAX_RULES:
+        if rules >= MAX_RULES and guards >= MAX_GUARDS:
             break
         rule = parse_sink_rule(item)
-        if rule is not None and rule.id not in ids:
-            ids.add(rule.id)
-            out.append(rule)
+        if rule is None or rule.id in ids:
+            continue
+        if (guards >= MAX_GUARDS) if rule.guard is not None else (rules >= MAX_RULES):
+            continue
+        if rule.guard is not None:
+            guards += 1
+        else:
+            rules += 1
+        ids.add(rule.id)
+        out.append(rule)
     return out
 
 

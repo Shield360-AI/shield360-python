@@ -59,6 +59,7 @@ tests/test_rasp_deception_frameworks.py
 tests/test_rasp_attack_agents.py
 tests/test_rasp_detect.py
 tests/test_rasp_file_hook.py
+tests/test_rasp_guards.py
 tests/test_rasp_hook_contracts.py
 tests/test_rasp_http_hook.py
 tests/test_rasp_iast.py

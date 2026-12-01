@@ -57,6 +57,8 @@ from shield360.rasp._middleware import (
 )
 from shield360.rasp._model_output import record_model_output, record_model_response, record_tool_arguments
 from shield360.rasp._reporter import RaspReporter, collect_components
+# SHIELD: CVE function guards — the reachability report (README "Reachability report").
+from shield360.rasp._guards import report_guards_now, set_guard_report_sink
 from shield360.rasp._rule_expr import RULE_EXPR_LIMITS, RULE_FIELDS, compile_rule_expr, evaluate_rule_expr
 from shield360.rasp._sinks import BUILT_IN_SINKS, parse_sink_rule, parse_sink_rules, set_sink_rules
 from shield360.rasp._types import ATTACK_TYPES, BLOCK_MESSAGE, Finding, RaspBlockedError, RaspInput, block_body
@@ -123,6 +125,7 @@ __all__ = [
 ]
 
 _COMPONENTS_EVERY_S = 24 * 60 * 60
+_GUARDS_FIRST_S = 15.0
 _PRODUCTION = frozenset(("prod", "production"))
 
 
@@ -178,6 +181,7 @@ class _Runtime:
     client: Optional[RaspConfigClient] = None
     reporter: Optional[RaspReporter] = None
     components_stop: Optional[threading.Event] = None
+    guards_stop: Optional[threading.Event] = None
     always_allowed: List[str] = []
 
 
@@ -222,12 +226,15 @@ def shutdown_rasp() -> None:
     """Removes the sink hooks and stops polling, reporting and the components timer (tests, re-init)."""
     uninstall_hooks()
     r = _runtime
-    client, reporter, components_stop = r.client, r.reporter, r.components_stop
-    r.client = r.reporter = r.components_stop = None
+    client, reporter, components_stop, guards_stop = r.client, r.reporter, r.components_stop, r.guards_stop
+    r.client = r.reporter = r.components_stop = r.guards_stop = None
     if client is not None:
         client.stop()
     if components_stop is not None:
         components_stop.set()
+    if guards_stop is not None:
+        guards_stop.set()
+    set_guard_report_sink(None)
     set_event_sink(None)
     set_iast_sink(None)
     if reporter is not None:
@@ -247,6 +254,23 @@ def _start_components(reporter: RaspReporter) -> threading.Event:
                 return
 
     threading.Thread(target=run, name="shield360-rasp-components", daemon=True).start()
+    return stop
+
+
+def _start_guards(reporter: RaspReporter) -> threading.Event:
+    """SHIELD: CVE function guards — reachability once modules had a moment to load, then daily; and on a first call."""
+    stop = threading.Event()
+    set_guard_report_sink(reporter.report_guards)
+
+    def run() -> None:
+        if stop.wait(_GUARDS_FIRST_S):
+            return
+        while True:
+            report_guards_now()
+            if stop.wait(_COMPONENTS_EVERY_S):
+                return
+
+    threading.Thread(target=run, name="shield360-rasp-guards", daemon=True).start()
     return stop
 
 
@@ -318,6 +342,8 @@ def init_rasp(
 
             if o.get("components") is not False and not runtime_packages_active():
                 _runtime.components_stop = _start_components(reporter)
+            if o.get("components") is not False:
+                _runtime.guards_stop = _start_guards(reporter)
 
         def warn(reason: str) -> None:
             # Logged once per reason (the client dedupes); trust on first use was already announced at start.

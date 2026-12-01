@@ -129,6 +129,10 @@ def _compile(p: str) -> Optional["re.Pattern[str]"]:
     return _regex_cache.get(p)
 
 
+# Guards' ``input`` patterns follow the same rules (README "CVE function guards").
+compile_pattern = _compile
+
+
 def clause_matches(req: VpRequest, c: Any) -> bool:
     if not isinstance(c, dict) or not isinstance(c.get("target"), str):
         return False

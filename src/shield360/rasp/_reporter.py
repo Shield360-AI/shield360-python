@@ -20,6 +20,9 @@ from .._trace_ids import trace_attrs, without_trace
 
 RASP_EVENT = "shield360.rasp.event"
 RASP_COMPONENT = "shield360.rasp.component"
+# SHIELD: CVE function guards — the reachability record sent with the components report.
+RASP_GUARDS = "shield360.rasp.guards"
+_MAX_GUARDS = 256
 PER_MINUTE = 100
 FOLD_S = 10.0
 _FLUSH_S = 2.0
@@ -173,6 +176,25 @@ class RaspReporter:  # pylint: disable=too-many-instance-attributes
                         },
                     }
                 )
+
+    def report_guards(self, guards: List[Dict[str, Any]]) -> None:
+        """SHIELD: CVE function guards — queues the reachability record (README
+        "Reachability report"): one ``shield360.rasp.guards`` record holding the
+        ``guards`` array, at most 256 entries. Never refused by the per-minute cap."""
+        if not guards:
+            return
+        keys = ("id", "wrapped", "version", "calls", "inputCalls", "firstCallAt")
+        with self._lock:
+            if len(self._queue) >= _MAX_QUEUED:
+                return
+            self._queue.append(
+                {
+                    "name": RASP_GUARDS,
+                    "time": _iso(self._now()),
+                    "attrs": {"shield360.rasp.app": self._application_name},
+                    "guards": [{k: g.get(k) for k in keys} for g in guards[:_MAX_GUARDS]],
+                }
+            )
 
     def stop(self, wait: Optional[float] = None) -> None:
         """Stops the reporter. What is queued is sent by the reporter's own

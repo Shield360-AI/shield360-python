@@ -14,22 +14,27 @@ target on a built-in type, which cannot be changed.
 For a method (a function on a class) ``arg`` counts from the first argument
 after the instance, as ``this`` is not an argument in the TypeScript SDK.
 ``field`` reads a mapping key or an attribute.
+
+SHIELD: CVE function guards (README "CVE function guards") go through the
+same wrapper: version-gated when applied, counted on every call, checked
+(capped by the ``virtual_patch`` mode) and, with ``maxMs``, timed.
 """
 
 from __future__ import annotations
 
 import inspect
 import threading
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from shield360.rasp import _detect, _sinks
+from shield360.rasp import _detect, _engine, _guards, _sinks
 from shield360.rasp._context import current_context, inputs_of
 from shield360.rasp._engine import allow_lists
 from shield360.rasp._hooks import _imports
 from shield360.rasp._hooks.code import cap_xml
-from shield360.rasp._hooks._wrap import Entry, restore, run_check, wrap_call
+from shield360.rasp._hooks._wrap import Entry, in_check, restore, run_check, wrap
 from shield360.rasp._sinks import SinkRule
-from shield360.rasp._types import Finding
+from shield360.rasp._types import Finding, RaspBlockedError, RaspInput
 
 _TAG = "rasp.sinks"
 _lock = threading.RLock()
@@ -82,6 +87,19 @@ def value_of(rule: SinkRule, args: Sequence[Any], kwargs: Mapping[str, Any], nam
     return None
 
 
+def guard_value(rule: SinkRule, args: Sequence[Any], kwargs: Mapping[str, Any], names: Sequence[str] = ()) -> Any:
+    """SHIELD: CVE function guards — the value the guard checks look at: the
+    argument, or its ``field`` (a mapping key or an attribute) whatever its type."""
+    if rule.arg < len(args):
+        v = args[rule.arg]
+    else:
+        name = names[rule.arg] if rule.arg < len(names) else ""
+        v = kwargs.get(name) if name else None
+    if rule.field and v is not None and not isinstance(v, (str, bytes, list, tuple)):
+        return v.get(rule.field) if isinstance(v, Mapping) else getattr(v, rule.field, None)
+    return v
+
+
 def detect(rule: SinkRule, value: Any) -> Optional[Finding]:
     ctx = current_context()
     if ctx is None:
@@ -122,6 +140,110 @@ def _inspect(rule: SinkRule, args: Sequence[Any], kwargs: Dict[str, Any], names:
     run_check(f"rule:{rule.id}", run)
 
 
+def _guard_finding(rule: SinkRule, found: Optional[RaspInput], action: str) -> Finding:
+    """SHIELD: CVE function guards — a guard's finding: attack ``virtual_patch``, rule ``vp.<id>``, its first CVE."""
+    return Finding("virtual_patch", f"vp.{rule.id}", input=found, cve=rule.guard.cve if rule.guard else None, action=action)
+
+
+def _inspect_guard(rule: SinkRule, args: Sequence[Any], kwargs: Dict[str, Any], names: Sequence[str], s: _guards.GuardStats) -> None:
+    """SHIELD: CVE function guards — runs the guard's check before the call (and counts tainted calls)."""
+
+    def run() -> Optional[Finding]:
+        ctx = current_context()
+        guard = rule.guard
+        assert guard is not None
+        if rule.check in _guards.GUARD_CHECKS:
+            value = guard_value(rule, args, kwargs, names)
+            if ctx is None:
+                # Outside a request only proto can say anything, and only at monitor level.
+                if rule.check == "proto" and _guards.run_guard_check("proto", guard, value, None).finding:
+                    return _guard_finding(rule, None, "monitor")
+                return None
+            r = _guards.run_guard_check(rule.check, guard, value, inputs_of(ctx))
+            if r.tainted:
+                s.input_calls += 1
+            return _guard_finding(rule, r.input, rule.action) if r.finding else None
+        if ctx is None:
+            return None
+        value = value_of(rule, args, kwargs, names)
+        found = detect(rule, value)
+        if (found is not None and found.input is not None) or (ctx.inputs and _guards.input_in(value, ctx.inputs, _guards.TAINT_MIN)):
+            s.input_calls += 1
+        return _guard_finding(rule, found.input, rule.action) if found is not None else None
+
+    run_check(f"rule:{rule.id}", run)
+
+
+def _guard_before(rule: SinkRule, args: Sequence[Any], kwargs: Dict[str, Any], names: Sequence[str]) -> Optional[float]:
+    """SHIELD: CVE function guards — a call of a guarded function: counted, checked
+    when RASP is on; returns the start time when the guard has ``maxMs``.
+    Outside a request this is a counter increment and a context lookup."""
+    s = _guards.guard_stats(rule.id)
+    _guards.count_call(s)
+    if not in_check() and _engine.is_active():
+        _inspect_guard(rule, args, kwargs, names, s)
+    return time.perf_counter() if rule.guard is not None and rule.guard.max_ms is not None else None
+
+
+def _guard_after(rule: SinkRule, start: float) -> None:
+    """SHIELD: CVE function guards — a call that took longer than ``maxMs`` (report-only, never blocks)."""
+    guard = rule.guard
+    if guard is None or guard.max_ms is None or (time.perf_counter() - start) * 1000 <= guard.max_ms:
+        return
+    try:
+        run_check(f"rule:{rule.id}", lambda: _guard_finding(rule, None, "monitor"))
+    except RaspBlockedError:
+        pass
+
+
+def _build(key: Tuple[int, str]) -> Any:
+    """The wrapper for one target: the rule in force there now decides (none: pass through)."""
+
+    def build(fn: Any, entry: Entry) -> Any:
+        if inspect.iscoroutinefunction(fn):
+
+            async def checked_async(*args: Any, **kwargs: Any) -> Any:
+                rule = _rules_of.get(key) if entry.on else None
+                if rule is None:
+                    return await fn(*args, **kwargs)
+                a = args[1:] if entry.bound else args
+                if rule.guard is None:
+                    _inspect(rule, a, kwargs, _params_of.get(key, ()))
+                    return await fn(*args, **kwargs)
+                start = _guard_before(rule, a, kwargs, _params_of.get(key, ()))
+                if start is None:
+                    return await fn(*args, **kwargs)
+                try:
+                    return await fn(*args, **kwargs)
+                finally:
+                    _guard_after(rule, start)
+
+            return checked_async
+
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            rule = _rules_of.get(key) if entry.on else None
+            if rule is None:
+                return fn(*args, **kwargs)
+            a = args[1:] if entry.bound else args
+            if rule.guard is None:
+                _inspect(rule, a, kwargs, _params_of.get(key, ()))
+                return fn(*args, **kwargs)
+            start = _guard_before(rule, a, kwargs, _params_of.get(key, ()))
+            if start is None:
+                return fn(*args, **kwargs)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _guard_after(rule, start)
+
+        return checked
+
+    return build
+
+
+_UNSET: Any = object()
+
+
 def resolve(module: Any, target: str) -> Optional[tuple]:
     """The owner and attribute name a rule's target names in a module."""
     segments = target.split(".")
@@ -133,27 +255,34 @@ def resolve(module: Any, target: str) -> Optional[tuple]:
     return owner, segments[-1]
 
 
-def apply_rule(rule: SinkRule, module: Any) -> None:
-    """Points the rule at its target in ``module``; leaves the module alone when the target does not fit."""
+def apply_rule(rule: SinkRule, module: Any, version: Any = _UNSET) -> None:
+    """Points the rule at its target in ``module``; leaves the module alone when
+    the target does not fit. A guard applies only when the installed version
+    (``version``, else read from the distribution's metadata; None = unreadable)
+    is in one of its ranges."""
     try:
+        stats = None
+        if rule.guard is not None:
+            stats = _guards.guard_stats(rule.id)
+            v = _guards.distribution_version(rule.module) if version is _UNSET else version
+            stats.version = v
+            if not _guards.version_in_ranges(v, rule.guard.versions):
+                return
         at = resolve(module, rule.target)
         if at is None:
             return
         key = (id(at[0]), at[1])
 
-        def before(args: Sequence[Any], kwargs: Dict[str, Any]) -> None:
-            current = _rules_of.get(key)
-            if current is not None:
-                _inspect(current, args, kwargs, _params_of.get(key, ()))
-
         with _lock:
-            entry = wrap_call(at[0], at[1], before, tag=_TAG)
+            entry = wrap(at[0], at[1], _build(key), tag=_TAG)
             if entry is None:
                 return
             if entry not in _entries:
                 _entries.append(entry)
             _params_of[key] = parameter_names(entry)
             _rules_of[key] = rule
+            if stats is not None:
+                stats.wrapped = True
     except Exception:  # pylint: disable=broad-exception-caught
         pass
 
@@ -173,6 +302,7 @@ def _apply(rules: List[SinkRule]) -> None:
         with _lock:
             previous = list(_entries)
             _rules_of.clear()
+            _guards.set_guards_in_force([r.id for r in rules if r.guard is not None])
             _imports.forget(_TAG)
             by_module: Dict[str, List[SinkRule]] = {}
             for r in rules:
